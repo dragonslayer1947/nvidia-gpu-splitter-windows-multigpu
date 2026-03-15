@@ -78,6 +78,9 @@ def create_app(backend: InferenceBackend, model_name: str = "gpu-splitter"):
         request_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
+        # Estimate prompt tokens (~4 chars per token for English text)
+        prompt_tokens = sum(len(m.get("content", "")) for m in messages) // 4
+
         if stream:
             return StreamingResponse(
                 _stream_chat(
@@ -99,6 +102,7 @@ def create_app(backend: InferenceBackend, model_name: str = "gpu-splitter"):
                 full_text.append(token)
 
             content = "".join(full_text)
+            completion_tokens = len(full_text)
 
             return JSONResponse({
                 "id": request_id,
@@ -113,9 +117,9 @@ def create_app(backend: InferenceBackend, model_name: str = "gpu-splitter"):
                     }
                 ],
                 "usage": {
-                    "prompt_tokens": -1,  # Not tracked
-                    "completion_tokens": len(full_text),
-                    "total_tokens": -1,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
                 },
             })
 
@@ -131,6 +135,10 @@ async def _stream_chat(
     request_id, created, model_name,
 ):
     """Yield SSE-formatted streaming chunks."""
+    # Estimate prompt tokens (~4 chars per token for English text)
+    prompt_tokens = sum(len(m.get("content", "")) for m in messages) // 4
+    completion_tokens = 0
+
     for token in backend.chat(
         messages=messages,
         max_tokens=max_tokens,
@@ -138,6 +146,7 @@ async def _stream_chat(
         top_p=top_p,
         stream=True,
     ):
+        completion_tokens += 1
         chunk = {
             "id": request_id,
             "object": "chat.completion.chunk",
@@ -153,7 +162,7 @@ async def _stream_chat(
         }
         yield f"data: {json.dumps(chunk)}\n\n"
 
-    # Send final chunk
+    # Send final chunk with usage stats
     final_chunk = {
         "id": request_id,
         "object": "chat.completion.chunk",
@@ -166,6 +175,11 @@ async def _stream_chat(
                 "finish_reason": "stop",
             }
         ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
     }
     yield f"data: {json.dumps(final_chunk)}\n\n"
     yield "data: [DONE]\n\n"
