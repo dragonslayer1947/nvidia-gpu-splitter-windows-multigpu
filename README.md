@@ -8,17 +8,21 @@ GPU Splitter automatically detects your NVIDIA GPUs, calculates optimal tensor s
 
 **Example:** Qwen 2.5 32B at Q5 quantization (~23GB) won't fit on a single 20GB GPU, but splits cleanly across 2x 20GB GPUs.
 
-## How It Works
+## Features
 
-- Uses **llama-cpp-python** with CUDA tensor splitting as the inference engine
-- Loads **GGUF quantized models** for maximum VRAM efficiency
-- Distributes weight tensors across GPUs proportionally to free VRAM
-- Provides an interactive terminal chat with streaming output
+- **Multi-GPU tensor splitting** with automatic VRAM-based ratio calculation
+- **Interactive chat** with rich markdown rendering and syntax highlighting
+- **OpenAI-compatible API server** for use with any client library
+- **Benchmarking** to measure tokens/sec across your GPU setup
+- **Session management** with save/load/export conversations
+- **Model hub** with curated recommendations and arbitrary HuggingFace downloads
+- **VRAM monitoring** with OOM prediction and warnings
+- **GGUF validation** to detect corrupted model files before loading
 
 ## Requirements
 
 - Windows 10/11
-- 2+ NVIDIA GPUs with CUDA support
+- 1+ NVIDIA GPUs with CUDA support
 - Python 3.10+
 - NVIDIA drivers installed (no CUDA toolkit needed)
 
@@ -51,8 +55,11 @@ python src/main.py info
 # Interactive model picker
 python src/main.py download
 
-# Or download a specific model
+# Download a specific recommended model
 python src/main.py download qwen25-32b-q4
+
+# Download from any HuggingFace repo
+python src/main.py download --repo Qwen/Qwen2.5-72B-Instruct-GGUF
 ```
 
 ### 4. Run Chat
@@ -66,27 +73,55 @@ python src/main.py run --model models/qwen2.5-32b-instruct-q4_k_m.gguf
 
 # With custom settings
 python src/main.py run --model path/to/model.gguf --ctx 8192 --temp 0.8
+
+# Manual GPU split (e.g., give more to GPU 1)
+python src/main.py run --split "0.4,0.6"
+```
+
+### 5. Benchmark
+
+```bash
+python src/main.py benchmark --model path/to/model.gguf --runs 3
+```
+
+### 6. API Server
+
+```bash
+# Start OpenAI-compatible server
+python src/main.py serve --model path/to/model.gguf --port 8000
+
+# Then use with any OpenAI client:
+# OPENAI_BASE_URL=http://localhost:8000/v1
 ```
 
 ## Chat Commands
 
-| Command   | Description                          |
-|-----------|--------------------------------------|
-| `/stats`  | Show VRAM usage and generation speed |
-| `/clear`  | Clear conversation history           |
-| `/system` | Change the system prompt             |
-| `/model`  | Show current model info              |
-| `/help`   | Show all commands                    |
-| `/quit`   | Exit the chat                        |
+| Command            | Description                              |
+|--------------------|------------------------------------------|
+| `/stats`           | Show GPU VRAM usage and generation speed |
+| `/clear`           | Clear conversation history               |
+| `/system [prompt]` | View or change the system prompt         |
+| `/model`           | Show model info and generation settings  |
+| `/save [name]`     | Save conversation to a file              |
+| `/load <name>`     | Load a saved conversation                |
+| `/sessions`        | List all saved sessions                  |
+| `/export [file]`   | Export chat as markdown                  |
+| `/temp <value>`    | Change temperature (0.0-2.0)            |
+| `/ctx`             | Show estimated context token usage       |
+| `/raw`             | Toggle markdown/raw output mode          |
+| `/help`            | Show all commands                        |
+| `/quit`            | Exit (auto-saves session)                |
 
 ## CLI Commands
 
-| Command    | Description                              |
-|------------|------------------------------------------|
-| `info`     | Show GPU info, VRAM, and system status   |
-| `list`     | List local and recommended models        |
-| `download` | Download a model from HuggingFace        |
-| `run`      | Load model across GPUs and start chat    |
+| Command     | Description                                    |
+|-------------|------------------------------------------------|
+| `info`      | Show GPU info, VRAM, and system status         |
+| `list`      | List local and recommended models              |
+| `download`  | Download a model from HuggingFace              |
+| `run`       | Load model across GPUs and start chat          |
+| `benchmark` | Measure inference speed (tokens/sec, TTFT)     |
+| `serve`     | Start OpenAI-compatible API server             |
 
 ## Configuration
 
@@ -95,11 +130,11 @@ Edit `config/default.yaml` to change defaults:
 ```yaml
 gpu:
   tensor_split: "auto"    # or [0.5, 0.5] for manual
-  vram_reserve_mb: 1500   # VRAM reserved per GPU
+  vram_reserve_mb: 1500   # Reserved per GPU for KV cache + CUDA overhead
 
 inference:
   n_ctx: 4096             # context window
-  flash_attn: true        # Flash Attention
+  flash_attn: true        # Flash Attention (recommended for Ada/Ampere+)
 
 generation:
   temperature: 0.7
@@ -113,7 +148,9 @@ generation:
 | Qwen 2.5 32B Instruct | Q5_K_M | ~23 GB | Best quality for 40GB total |
 | Qwen 2.5 32B Instruct | Q4_K_M | ~19 GB | More headroom for context |
 | DeepSeek R1 Distill 32B | Q5_K_M | ~23 GB | Strong reasoning |
+| DeepSeek R1 Distill 32B | Q4_K_M | ~19 GB | Reasoning, lighter |
 | Qwen 2.5 14B Instruct | Q8_0 | ~15 GB | Fits on single GPU |
+| Llama 3.1 8B Instruct | Q8_0 | ~8 GB | Fast, good for testing |
 
 ## How Tensor Splitting Works
 
@@ -121,6 +158,7 @@ generation:
 2. KV cache is also distributed proportionally
 3. During inference, cross-GPU data transfer happens via CUDA peer-to-peer
 4. On PCIe 4.0, overhead is typically 5-15% for token generation
+5. Split ratios are auto-calculated proportional to free VRAM per GPU
 
 ## License
 

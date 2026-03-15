@@ -1,11 +1,12 @@
 """Tensor split ratio calculation for multi-GPU inference."""
 
 import os
-import struct
+from pathlib import Path
 
 from src.gpu_detect import GPUInfo
 
-# Reserved VRAM per GPU (MB) for KV cache, CUDA overhead, and OS/display
+# Reserved VRAM per GPU (MB) for KV cache, CUDA overhead, and OS/display.
+# Breakdown: ~500MB CUDA context + ~500-800MB KV cache (4K ctx) + ~200MB OS
 DEFAULT_VRAM_RESERVE_MB = 1500
 
 
@@ -19,6 +20,9 @@ def calculate_split_ratios(
 
     Returns a list of floats that sum to 1.0, one per GPU, representing
     what proportion of the model each GPU should hold.
+
+    The ratios are proportional to each GPU's usable free VRAM (free minus reserve).
+    GPU 0 on Windows typically has less free VRAM due to display driver overhead.
     """
     if gpu_indices is not None:
         gpus = [g for g in gpus if g.index in gpu_indices]
@@ -42,10 +46,15 @@ def calculate_split_ratios(
 
     # Check if model fits
     if model_size_mb is not None and model_size_mb > total_usable:
+        deficit_mb = model_size_mb - total_usable
         raise ValueError(
-            f"Model ({model_size_mb} MB) is too large for available VRAM "
-            f"({total_usable} MB usable across {len(gpus)} GPUs). "
-            f"Try a smaller quantization or reduce context length."
+            f"Model ({model_size_mb} MB / {model_size_mb / 1024:.1f} GB) is too large "
+            f"for available VRAM ({total_usable} MB usable across {len(gpus)} GPUs). "
+            f"Short by {deficit_mb} MB.\n"
+            f"Suggestions:\n"
+            f"  - Use a lower quantization (Q4_K_M instead of Q5_K_M saves ~20%)\n"
+            f"  - Close other GPU applications to free VRAM\n"
+            f"  - Reduce context length to lower VRAM reserve needs"
         )
 
     # Calculate proportional ratios
@@ -53,13 +62,61 @@ def calculate_split_ratios(
     return ratios
 
 
+def validate_manual_split(split_str: str, num_gpus: int) -> list[float]:
+    """Validate and parse a manual split ratio string like '0.5,0.5'.
+
+    Raises ValueError with descriptive message on invalid input.
+    """
+    try:
+        ratios = [float(x.strip()) for x in split_str.split(",")]
+    except ValueError:
+        raise ValueError(
+            f"Invalid split format: '{split_str}'. "
+            f"Expected comma-separated numbers like '0.5,0.5'."
+        )
+
+    if len(ratios) != num_gpus:
+        raise ValueError(
+            f"Split has {len(ratios)} values but {num_gpus} GPUs detected. "
+            f"Provide exactly {num_gpus} values (e.g., "
+            f"{','.join(['0.' + str(10 // num_gpus)] * num_gpus)})"
+        )
+
+    for i, r in enumerate(ratios):
+        if r < 0:
+            raise ValueError(f"Split ratio {i} is negative ({r}). All values must be >= 0.")
+
+    total = sum(ratios)
+    if total <= 0:
+        raise ValueError("Split ratios sum to 0. At least one must be positive.")
+
+    # Normalize to sum to 1.0 (user doesn't need to provide exact ratios)
+    ratios = [r / total for r in ratios]
+    return ratios
+
+
 def estimate_model_size_from_gguf(filepath: str) -> int:
     """Estimate model size in MB by reading GGUF file size.
 
-    For a more accurate estimate we use the actual file size, since GGUF
-    files are essentially the serialized model weights plus a small header.
+    Also handles split GGUF files (e.g., model-00001-of-00003.gguf) by
+    summing all parts.
     """
-    size_bytes = os.path.getsize(filepath)
+    path = Path(filepath)
+
+    if not path.exists():
+        raise FileNotFoundError(f"Model file not found: {filepath}")
+
+    # Check for split files
+    name = path.stem
+    if "-00001-of-" in name:
+        # This is part 1 of a split model. Find all parts.
+        pattern = name.split("-00001-of-")[0] + "-*-of-*.gguf"
+        parts = sorted(path.parent.glob(pattern))
+        if parts:
+            total_bytes = sum(p.stat().st_size for p in parts)
+            return total_bytes // (1024 * 1024)
+
+    size_bytes = path.stat().st_size
     return size_bytes // (1024 * 1024)
 
 
@@ -101,9 +158,8 @@ def estimate_model_size_from_name(filename: str) -> int | None:
     if bpp is None:
         bpp = 4.5  # Default assumption: Q4_K_M
 
-    # Size in MB = params (billions) * bits_per_param * 1e9 / 8 / 1024^2
     size_mb = int(param_count * bpp * 1e9 / 8 / (1024 * 1024))
-    return size_mb
+    return max(size_mb, 1)  # Ensure non-zero
 
 
 def check_model_fit(
@@ -129,8 +185,11 @@ def check_model_fit(
     if not fits:
         suggestions = []
         if n_ctx > 2048:
-            suggestions.append(f"Reduce context length from {n_ctx} to {n_ctx // 2}")
-        suggestions.append("Use a lower quantization (e.g., Q4_K_M instead of Q5_K_M)")
+            suggestions.append(
+                f"Reduce context length from {n_ctx} to {n_ctx // 2} "
+                f"(saves ~{(n_ctx - n_ctx // 2) * 0.2:.0f} MB KV cache)"
+            )
+        suggestions.append("Use a lower quantization (Q4_K_M saves ~20% vs Q5_K_M)")
         suggestions.append("Close other GPU applications to free VRAM")
         result["suggestions"] = suggestions
 

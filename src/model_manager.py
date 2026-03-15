@@ -1,10 +1,12 @@
-"""Model downloading, discovery, and management."""
+"""Model downloading, discovery, validation, and management."""
 
 import os
+import shutil
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
+from rich.panel import Panel
 
 console = Console()
 
@@ -45,7 +47,49 @@ RECOMMENDED_MODELS = {
         "estimated_size_gb": 19,
         "description": "Reasoning model, lighter quantization.",
     },
+    "llama3-8b-q8": {
+        "repo_id": "QuantFactory/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "filename": "Meta-Llama-3.1-8B-Instruct.Q8_0.gguf",
+        "display_name": "Llama 3.1 8B Instruct (Q8_0)",
+        "estimated_size_gb": 8,
+        "description": "Fast, fits single GPU. Good for testing.",
+    },
 }
+
+# GGUF magic number for validation
+GGUF_MAGIC = b"GGUF"
+
+
+def validate_gguf(filepath: Path) -> tuple[bool, str]:
+    """Validate that a file is a valid GGUF file by checking the magic number."""
+    if not filepath.exists():
+        return False, f"File not found: {filepath}"
+
+    if filepath.stat().st_size < 8:
+        return False, f"File too small to be a GGUF model: {filepath.stat().st_size} bytes"
+
+    try:
+        with open(filepath, "rb") as f:
+            magic = f.read(4)
+        if magic != GGUF_MAGIC:
+            return False, f"Not a valid GGUF file (magic: {magic!r}, expected: {GGUF_MAGIC!r})"
+    except PermissionError:
+        return False, f"Permission denied reading: {filepath}"
+    except OSError as e:
+        return False, f"Error reading file: {e}"
+
+    return True, "Valid GGUF file"
+
+
+def check_disk_space(dest_dir: Path, required_gb: float) -> tuple[bool, float]:
+    """Check if there's enough disk space for a download.
+
+    Returns (has_space, available_gb).
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(str(dest_dir))
+    available_gb = usage.free / (1024 ** 3)
+    return available_gb >= required_gb, available_gb
 
 
 def discover_local_models(search_dir: Path) -> list[dict]:
@@ -55,12 +99,21 @@ def discover_local_models(search_dir: Path) -> list[dict]:
         return models
 
     for path in sorted(search_dir.rglob("*.gguf")):
+        # Skip split parts (only count the first part)
+        stem = path.stem
+        if "-000" in stem and "-00001-of-" not in stem:
+            continue
+
         size_mb = path.stat().st_size // (1024 * 1024)
+        valid, msg = validate_gguf(path)
+
         models.append({
             "path": path,
             "filename": path.name,
             "size_mb": size_mb,
             "size_gb": round(size_mb / 1024, 1),
+            "valid": valid,
+            "validation_msg": msg,
         })
 
     return models
@@ -88,7 +141,6 @@ def download_model(
             allow_patterns=[filename],
             local_dir=str(dest_dir / repo_id.split("/")[-1]),
         )
-        # Find the first matching file
         local_path = Path(local_dir)
         gguf_files = sorted(local_path.rglob("*.gguf"))
         if not gguf_files:
@@ -104,9 +156,61 @@ def download_model(
         return Path(local_path)
 
 
+def download_from_hf(
+    repo_id: str,
+    filename: str | None,
+    dest_dir: Path,
+) -> Path:
+    """Download any GGUF model from a HuggingFace repo.
+
+    If filename is not specified, lists available GGUF files in the repo
+    and lets the user pick one.
+    """
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if filename is None:
+        # List available GGUF files in the repo
+        console.print(f"[dim]Scanning {repo_id} for GGUF files...[/dim]")
+        try:
+            files = api.list_repo_files(repo_id)
+        except Exception as e:
+            raise ValueError(f"Could not access repo '{repo_id}': {e}")
+
+        gguf_files = [f for f in files if f.endswith(".gguf")]
+        if not gguf_files:
+            raise ValueError(f"No GGUF files found in repo: {repo_id}")
+
+        # Show available files
+        console.print(f"\n[bold]GGUF files in {repo_id}:[/bold]")
+        for i, f in enumerate(gguf_files, 1):
+            console.print(f"  {i}. {f}")
+
+        while True:
+            try:
+                choice = input(f"\nSelect file (1-{len(gguf_files)}): ").strip()
+                idx = int(choice) - 1
+                if 0 <= idx < len(gguf_files):
+                    filename = gguf_files[idx]
+                    break
+                console.print("[red]Invalid number.[/red]")
+            except (ValueError, EOFError, KeyboardInterrupt):
+                return None
+
+    console.print(f"[yellow]Downloading: {repo_id}/{filename}[/yellow]")
+    local_path = hf_hub_download(
+        repo_id=repo_id,
+        filename=filename,
+        local_dir=str(dest_dir),
+    )
+    return Path(local_path)
+
+
 def print_recommended_models() -> None:
     """Display the curated list of recommended models."""
-    table = Table(title="Recommended Models for Multi-GPU")
+    table = Table(title="Recommended Models for Multi-GPU", border_style="cyan")
     table.add_column("#", style="cyan", width=3)
     table.add_column("Key", style="green")
     table.add_column("Model", style="white")
@@ -131,13 +235,15 @@ def interactive_model_select(model_dir: Path) -> Path | None:
 
     if local_models:
         console.print("\n[bold]Local Models:[/bold]")
-        table = Table()
+        table = Table(border_style="green")
         table.add_column("#", style="cyan", width=3)
         table.add_column("Filename", style="green")
         table.add_column("Size", justify="right", style="yellow")
+        table.add_column("Status", style="dim")
 
         for i, m in enumerate(local_models, 1):
-            table.add_row(str(i), m["filename"], f"{m['size_gb']} GB")
+            status = "[green]valid[/green]" if m["valid"] else f"[red]{m['validation_msg']}[/red]"
+            table.add_row(str(i), m["filename"], f"{m['size_gb']} GB", status)
 
         console.print(table)
 
@@ -145,10 +251,14 @@ def interactive_model_select(model_dir: Path) -> Path | None:
     print_recommended_models()
 
     console.print()
-    if local_models:
-        console.print("[dim]Enter a number to select a local model, or 'd<number>' to download (e.g., d1).[/dim]")
-    else:
-        console.print("[dim]Enter a number to download a model.[/dim]")
+    console.print(Panel(
+        "[dim]Enter a number for a local model\n"
+        "Enter 'd<number>' to download a recommended model (e.g., d1)\n"
+        "Enter 'hf <repo_id>' to download from any HuggingFace repo\n"
+        "Enter a file path to load a specific .gguf file[/dim]",
+        title="Selection",
+        border_style="dim",
+    ))
 
     while True:
         try:
@@ -159,13 +269,38 @@ def interactive_model_select(model_dir: Path) -> Path | None:
         if not choice:
             continue
 
-        # Download choice
+        # HuggingFace repo download
+        if choice.lower().startswith("hf "):
+            repo_id = choice[3:].strip()
+            try:
+                path = download_from_hf(repo_id, None, model_dir)
+                if path:
+                    console.print(f"[green]Downloaded to: {path}[/green]")
+                    return path
+            except Exception as e:
+                console.print(f"[red]Download failed: {e}[/red]")
+            continue
+
+        # Download from recommended list
         if choice.lower().startswith("d"):
             try:
                 idx = int(choice[1:]) - 1
                 keys = list(RECOMMENDED_MODELS.keys())
                 if 0 <= idx < len(keys):
                     model_info = RECOMMENDED_MODELS[keys[idx]]
+
+                    # Check disk space
+                    has_space, available = check_disk_space(
+                        model_dir, model_info["estimated_size_gb"] * 1.1
+                    )
+                    if not has_space:
+                        console.print(
+                            f"[red]Insufficient disk space! "
+                            f"Need ~{model_info['estimated_size_gb']} GB, "
+                            f"available: {available:.1f} GB[/red]"
+                        )
+                        continue
+
                     path = download_model(
                         model_info["repo_id"],
                         model_info["filename"],
@@ -179,13 +314,19 @@ def interactive_model_select(model_dir: Path) -> Path | None:
                 console.print("[red]Invalid input. Use d1, d2, etc.[/red]")
             continue
 
-        # Local model choice
+        # Local model selection by number
         try:
             idx = int(choice) - 1
             if local_models and 0 <= idx < len(local_models):
-                return local_models[idx]["path"]
-            # If no local models, treat as download index
+                selected = local_models[idx]
+                if not selected["valid"]:
+                    console.print(f"[yellow]Warning: {selected['validation_msg']}[/yellow]")
+                    confirm = input("Load anyway? (y/n): ").strip().lower()
+                    if confirm != "y":
+                        continue
+                return selected["path"]
             elif not local_models:
+                # If no local models, treat number as download index
                 keys = list(RECOMMENDED_MODELS.keys())
                 if 0 <= idx < len(keys):
                     model_info = RECOMMENDED_MODELS[keys[idx]]
@@ -200,6 +341,6 @@ def interactive_model_select(model_dir: Path) -> Path | None:
         except ValueError:
             # Maybe it's a direct path
             p = Path(choice)
-            if p.exists() and p.suffix == ".gguf":
+            if p.exists() and p.suffix.lower() == ".gguf":
                 return p
             console.print("[red]Invalid input. Enter a number or a path to a .gguf file.[/red]")

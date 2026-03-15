@@ -1,15 +1,24 @@
 """VRAM monitoring and OOM prediction utilities."""
 
-import pynvml
-
 
 def get_vram_usage() -> dict[int, dict]:
     """Query current VRAM usage for all GPUs.
 
     Returns dict keyed by GPU index:
         {0: {"total_mb": 20475, "used_mb": 15000, "free_mb": 5475}, ...}
+
+    Raises RuntimeError if pynvml fails.
     """
-    pynvml.nvmlInit()
+    try:
+        import pynvml
+    except ImportError:
+        raise RuntimeError("pynvml is not installed.")
+
+    try:
+        pynvml.nvmlInit()
+    except pynvml.NVMLError as e:
+        raise RuntimeError(f"NVIDIA driver error: {e}") from e
+
     try:
         count = pynvml.nvmlDeviceGetCount()
         usage = {}
@@ -23,7 +32,10 @@ def get_vram_usage() -> dict[int, dict]:
             }
         return usage
     finally:
-        pynvml.nvmlShutdown()
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
 
 
 def format_vram_status(usage: dict[int, dict]) -> str:
@@ -33,7 +45,7 @@ def format_vram_status(usage: dict[int, dict]) -> str:
         info = usage[idx]
         used_gb = info["used_mb"] / 1024
         total_gb = info["total_mb"] / 1024
-        pct = info["used_mb"] / info["total_mb"] * 100
+        pct = info["used_mb"] / info["total_mb"] * 100 if info["total_mb"] > 0 else 0
         parts.append(f"GPU {idx}: {used_gb:.1f}/{total_gb:.1f} GB ({pct:.0f}%)")
     return " | ".join(parts)
 
@@ -42,9 +54,10 @@ def check_vram_warning(usage: dict[int, dict], threshold_mb: int = 500) -> str |
     """Return a warning string if any GPU is running low on free VRAM."""
     warnings = []
     for idx in sorted(usage.keys()):
-        if usage[idx]["free_mb"] < threshold_mb:
+        free = usage[idx]["free_mb"]
+        if free < threshold_mb:
             warnings.append(
-                f"GPU {idx} has only {usage[idx]['free_mb']} MB free! "
-                f"Consider using /clear to reset context."
+                f"GPU {idx} critically low: only {free} MB free! "
+                f"Use /clear to reset context."
             )
     return "\n".join(warnings) if warnings else None
